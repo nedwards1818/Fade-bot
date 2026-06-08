@@ -6,7 +6,7 @@ const PORT = process.env.PORT || 3001;
 
 app.use(cors({
   origin: "*",
-  methods: ["GET", "OPTIONS"],
+  methods: ["GET", "POST", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
 app.options("*", cors());
@@ -25,7 +25,6 @@ app.get("/oembed", async (req, res) => {
     return res.status(400).json({ error: "Missing tweet URL" });
   }
 
-  // Only allow twitter.com / x.com URLs
   if (!/https?:\/\/(www\.)?(twitter\.com|x\.com)\//i.test(url)) {
     return res.status(400).json({ error: "Only Twitter/X URLs are supported" });
   }
@@ -40,7 +39,6 @@ app.get("/oembed", async (req, res) => {
 
     const data = await response.json();
 
-    // Extract plain text from the HTML embed
     const match = data.html?.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
     if (!match) {
       return res.status(502).json({ error: "Could not parse tweet text" });
@@ -60,6 +58,48 @@ app.get("/oembed", async (req, res) => {
   } catch (err) {
     console.error("oEmbed error:", err);
     res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Claude proxy — keeps API key server-side
+app.post("/analyze", async (req, res) => {
+  const { tweetText } = req.body;
+
+  if (!tweetText) {
+    return res.status(400).json({ error: "Missing tweetText" });
+  }
+
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) {
+    return res.status(500).json({ error: "Anthropic API key not configured on server" });
+  }
+
+  try {
+    const response = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 1000,
+        messages: [{
+          role: "user",
+          content: `You are a sports betting assistant. Someone posted this tweet:\n\n"""${tweetText}"""\n\nYour job:\n1. Determine if this tweet contains a sports bet (spread, moneyline, over/under, or parlay).\n2. If it does, extract the bet and produce the OPPOSITE (fade) bet.\n3. Return ONLY a JSON object — no markdown, no explanation — with these exact keys:\n   - "is_bet": true or false\n   - "sport": "NFL", "NBA", "MLB", or "NHL" (or null)\n   - "original_bet": short plain-English description of the bet (e.g. "Chiefs -6.5")\n   - "fade_bet": the opposite bet in plain English (e.g. "Bears +6.5")\n   - "bet_type": "spread" | "moneyline" | "over_under" | "parlay" | "other"\n   - "confidence": "high" | "medium" | "low"\n   - "reasoning": one sentence explaining the fade logic\n   - "copy_text": a ready-to-paste tweet reply, max 240 chars, with the fade bet and a note to fade @BookItWithTrent`
+        }]
+      })
+    });
+
+    const data = await response.json();
+    const raw = data.content.map(c => c.text || "").join("");
+    const clean = raw.replace(/```json|```/g, "").trim();
+    const parsed = JSON.parse(clean);
+    res.json(parsed);
+  } catch (err) {
+    console.error("Claude error:", err);
+    res.status(500).json({ error: "Failed to analyze bet" });
   }
 });
 
